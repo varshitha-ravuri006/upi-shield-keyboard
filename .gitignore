@@ -1,0 +1,23 @@
+# ===== Android Studio / IntelliJ =====
+.idea/
+*.iml
+
+# ===== Gradle / build outputs =====
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# ===== Local machine config =====
+local.properties
+
+# ===== OS junk =====
+.DS_Store
+Thumbs.db
+
+# ===== Packages / artifacts =====
+*.apk
+*.aab
+*.log
