@@ -1,134 +1,104 @@
 package com.example.upishieldkeyboard
 
 import android.inputmethodservice.InputMethodService
+import android.text.InputType
 import android.view.View
 import android.view.inputmethod.InputConnection
 import android.widget.Button
 import android.widget.Toast
-import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class UPIShieldIME : InputMethodService(), View.OnClickListener {
 
-    override fun onCreateInputView(): View {
-        // Inflate our custom keyboard layout
-        val view = layoutInflater.inflate(R.layout.keyboard_input, null)
+    private val engine = ThreatDetectorEngine()
+    private var banner: android.widget.TextView? = null
 
-        // Attach click listeners to keys
+    // Scope tied to the keyboard's lifetime; launches on Main by default
+    private val shieldScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    override fun onCreateInputView(): View {
+        val view = layoutInflater.inflate(R.layout.keyboard_input, null)
+        banner = view.findViewById(R.id.shield_banner)   // <-- add this
         view.findViewById<Button>(R.id.key_q).setOnClickListener(this)
         view.findViewById<Button>(R.id.key_w).setOnClickListener(this)
         view.findViewById<Button>(R.id.key_e).setOnClickListener(this)
-
         return view
     }
 
     override fun onClick(v: View?) {
         val ic: InputConnection = currentInputConnection ?: return
 
-        // 1) What character should this key type?
         val text = when (v?.id) {
             R.id.key_q -> "Q"
             R.id.key_w -> "W"
             R.id.key_e -> "E"
             else -> ""
         }
-
-        // 2) Type it into the focused text field
         if (text.isNotEmpty()) {
             ic.commitText(text, 1)
         }
 
-        // 3) Run our simple fraud / UPI check
         runShieldCheck(ic)
     }
 
-    // --- Very simple first version of UPI Shield ---
-
     private fun runShieldCheck(ic: InputConnection) {
-        val before = ic.getTextBeforeCursor(80, 0)?.toString() ?: ""
-        val after  = ic.getTextAfterCursor(80, 0)?.toString() ?: ""
+        if (isSensitiveField()) return
+
+        val before = ic.getTextBeforeCursor(120, 0)?.toString() ?: ""
+        val after  = ic.getTextAfterCursor(120, 0)?.toString() ?: ""
         val fullText = before + after
 
-        val result = analyzeRisk(fullText)
+        shieldScope.launch {
+            val result = withContext(Dispatchers.Default) { engine.analyze(fullText) }
+            val level = engine.levelFor(result.score)
 
-        if (result.level == RiskLevel.SAFE) {
-            // No warning, quietly return
-            return
-        }
+            if (level == ThreatDetectorEngine.RiskLevel.SAFE) {
+                banner?.visibility = View.GONE
+                return@launch
+            }
 
-        // Build a short message from reasons
-        val msg = when (result.level) {
-            RiskLevel.CAUTION -> "⚠️ UPI Shield: Please double-check – ${result.reasons.joinToString("; ")}"
-            RiskLevel.DANGER  -> "🚨 UPI Shield: HIGH RISK – ${result.reasons.joinToString("; ")}"
-            else              -> "" // already handled above
-        }
-        Log.d("UPIShield", "Triggered: text='$fullText'")
+            withContext(Dispatchers.IO) {
+                ShieldLogger.logEvent(this@UPIShieldIME, level, result.reasons, fullText)
+            }
 
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-        Log.d("UPIShield", "Risk=${result.level} text='$fullText' reasons=${result.reasons}")
-    }
-    private fun analyzeRisk(text: String): ShieldResult {
-        val reasons = mutableListOf<String>()
-
-        val lower = text.lowercase()
-
-        // 1. Detect UPI handle patterns
-        val hasUpiWord  = "upi" in lower
-        val hasHandleSbi = "@oksbi" in lower || "@oksbiq" in lower
-        val hasHandleHdfc = "@okhdfcbank" in lower
-
-        if (hasUpiWord) {
-            reasons += "UPI transfer detected"
-        }
-        if (hasHandleSbi || hasHandleHdfc) {
-            reasons += "Known UPI handle pattern"
-        }
-
-        // 2. Try to spot an amount (very rough pattern)
-        //    Looks for a number like 500 or 15000 in the text
-        val amountRegex = Regex("""\b\d{2,6}\b""")
-        val match = amountRegex.find(lower)
-        val amount = match?.value?.toIntOrNull()
-
-        if (amount != null) {
-            when {
-                amount >= 50000 -> reasons += "Very high amount: ₹$amount"
-                amount >= 10000 -> reasons += "High amount: ₹$amount"
-                amount >= 2000  -> reasons += "Medium amount: ₹$amount"
+            // Show the warning INSIDE the keyboard
+            banner?.apply {
+                text = when (level) {
+                    ThreatDetectorEngine.RiskLevel.DANGER ->
+                        "🚨 HIGH RISK (${result.score}): ${result.reasons.joinToString("; ")}"
+                    else ->
+                        "⚠️ CAUTION (${result.score}): ${result.reasons.joinToString("; ")}"
+                }
+                setBackgroundColor(
+                    if (level == ThreatDetectorEngine.RiskLevel.DANGER) 0xFFD32F2F.toInt()  // red
+                    else 0xFFF9A825.toInt()                                                 // amber
+                )
+                visibility = View.VISIBLE
             }
         }
-
-        // 3. Trigger words (common in scams)
-        val triggerWords = listOf("refund", "kyc", "lottery", "verification", "offer", "cashback")
-        val foundTriggers = triggerWords.filter { it in lower }
-        if (foundTriggers.isNotEmpty()) {
-            reasons += "Suspicious words: ${foundTriggers.joinToString(", ")}"
-        }
-
-        // Decide RiskLevel based on what we saw
-        val level = when {
-            hasUpiWord && amount != null && amount >= 50000 -> RiskLevel.DANGER
-            hasUpiWord && (hasHandleSbi || hasHandleHdfc) && amount != null && amount >= 10000 -> RiskLevel.DANGER
-            hasUpiWord && (hasHandleSbi || hasHandleHdfc) -> RiskLevel.CAUTION
-            hasUpiWord && amount != null && amount >= 2000 -> RiskLevel.CAUTION
-            hasUpiWord && foundTriggers.isNotEmpty() -> RiskLevel.CAUTION
-            else -> RiskLevel.SAFE
-        }
-
-        return ShieldResult(level, reasons)
     }
 
+    /** True if the current field is a password or numeric PIN — we never scan those. */
+    private fun isSensitiveField(): Boolean {
+        val editor = currentInputEditorInfo ?: return false
+        val variation = editor.inputType and InputType.TYPE_MASK_VARIATION
+        val isNumberPassword =
+            (editor.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER &&
+                    (editor.inputType and InputType.TYPE_NUMBER_VARIATION_PASSWORD) != 0
 
-
-    enum class RiskLevel {
-        SAFE,
-        CAUTION,
-        DANGER
+        return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                isNumberPassword
     }
 
-    data class ShieldResult(
-        val level: RiskLevel,
-        val reasons: List<String>
-    )
-
+    override fun onDestroy() {
+        super.onDestroy()
+        shieldScope.cancel()   // don't leak the scope when the keyboard is torn down
+    }
 }
-
